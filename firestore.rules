@@ -1,0 +1,768 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global Default-Deny Catch-All Safety Net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // GLOBAL PRIMITIVES & TRUSTED IDENTITY HELPERS
+    // =========================================================================
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isBootstrapAdmin() {
+      return isVerifiedUser() && request.auth.token.email == 'rsathishrajanml4788@gmail.com';
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+      );
+    }
+
+    function isOwner(uid) {
+      return isVerifiedUser() && request.auth.uid == uid;
+    }
+
+    // Master Gate: Verifies live membership against /buildings/venkatadri (used on get/writes, NEVER on list)
+    function isBuildingMember() {
+      return isBootstrapAdmin() || (
+        isVerifiedUser() &&
+        exists(/databases/$(database)/documents/buildings/venkatadri) &&
+        request.auth.uid in get(/databases/$(database)/documents/buildings/venkatadri).data.memberUids
+      );
+    }
+
+    // Secure list helper (zero get()/exists() lookups inside allow list)
+    function canListBuildingDoc() {
+      return isVerifiedUser() && (
+        isBootstrapAdmin() ||
+        (existing().memberUids is list && request.auth.uid in existing().memberUids)
+      );
+    }
+
+    function isValidApartmentId(apt) {
+      return apt is string && apt in ['A1', 'A2', 'B1', 'B2'];
+    }
+
+    function isValidMonthKey(mk) {
+      return mk is string && mk.size() == 7 && mk.matches('^[0-9]{4}-[0-9]{2}$');
+    }
+
+    function isValidDateStr(d) {
+      return d is string && d.size() <= 20;
+    }
+
+    function isValidUidList(arr, maxLen) {
+      return arr is list && arr.size() >= 1 && arr.size() <= maxLen && arr[0] is string && arr[0].size() <= 128;
+    }
+
+    function isValidStringList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= 120));
+    }
+
+    function isValidObjectList(arr, maxLen) {
+      return arr is list && arr.size() <= maxLen && (arr.size() == 0 || arr[0] is map);
+    }
+
+    function emailKey() {
+      return 'inv_' + request.auth.token.email.lower().replace('[^a-z0-9]', '_');
+    }
+
+    // =========================================================================
+    // VALIDATION BLUEPRINTS (Anti-Update-Gap Helpers)
+    // =========================================================================
+
+    function isValidBuilding(data) {
+      return data.keys().hasAll([
+        'name', 'location', 'apartments', 'categories', 'approvalThreshold',
+        'approvalQuorum', 'targetFundBalance', 'minFundBalance',
+        'defaultMonthlyContribution', 'openingFundBalance', 'rotationEnabled',
+        'currentTreasurerApartment', 'currentTreasurerName', 'memberUids',
+        'adminUids', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'name', 'location', 'apartments', 'categories', 'approvalThreshold',
+        'approvalQuorum', 'targetFundBalance', 'minFundBalance',
+        'defaultMonthlyContribution', 'openingFundBalance', 'rotationEnabled',
+        'currentTreasurerApartment', 'currentTreasurerName', 'memberUids',
+        'adminUids', 'ownerId', 'createdAt', 'updatedAt'
+      ]) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.location is string && data.location.size() >= 1 && data.location.size() <= 100 &&
+      data.apartments is list && data.apartments.size() == 4 && data.apartments[0] is map &&
+      isValidStringList(data.categories, 25) &&
+      data.approvalThreshold is number && data.approvalThreshold >= 0 &&
+      data.approvalQuorum is number && data.approvalQuorum >= 1 && data.approvalQuorum <= 4 &&
+      data.targetFundBalance is number && data.targetFundBalance >= 0 &&
+      data.minFundBalance is number && data.minFundBalance >= 0 &&
+      data.defaultMonthlyContribution is number && data.defaultMonthlyContribution >= 0 &&
+      data.openingFundBalance is number &&
+      data.rotationEnabled is bool &&
+      isValidApartmentId(data.currentTreasurerApartment) &&
+      data.currentTreasurerName is string && data.currentTreasurerName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      isValidUidList(data.adminUids, 8) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdminRegistry(data) {
+      return data.keys().hasAll(['uid', 'apartmentId', 'displayName', 'assignedBy', 'createdAt', 'updatedAt']) &&
+      data.keys().hasOnly(['uid', 'apartmentId', 'displayName', 'assignedBy', 'createdAt', 'updatedAt']) &&
+      data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+      isValidApartmentId(data.apartmentId) &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+      data.assignedBy is string && data.assignedBy.size() >= 1 && data.assignedBy.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidResidentPublic(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'apartmentId', 'role', 'active', 'hasPin', 'memberUids', 'createdAt', 'updatedAt']) &&
+      data.keys().hasOnly(['uid', 'displayName', 'apartmentId', 'role', 'active', 'hasPin', 'memberUids', 'createdAt', 'updatedAt']) &&
+      data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+      isValidApartmentId(data.apartmentId) &&
+      data.role in ['admin', 'member'] &&
+      data.active is bool &&
+      data.hasPin is bool &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidResidentPrivate(data) {
+      return data.keys().hasAll(['ownerId', 'email', 'phone', 'pinCode', 'updatedAt']) &&
+      data.keys().hasOnly(['ownerId', 'email', 'phone', 'pinCode', 'updatedAt']) &&
+      data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 &&
+      data.email is string && data.email.size() <= 150 &&
+      data.phone is string && data.phone.size() <= 30 &&
+      data.pinCode is string && data.pinCode.size() <= 8 &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidMemberInvite(data) {
+      return data.keys().hasAll(['email', 'displayName', 'phone', 'apartmentId', 'role', 'pinCode', 'claimed', 'claimedByUid', 'adminUids', 'createdBy', 'createdAt', 'updatedAt']) &&
+      data.keys().hasOnly(['email', 'displayName', 'phone', 'apartmentId', 'role', 'pinCode', 'claimed', 'claimedByUid', 'adminUids', 'createdBy', 'createdAt', 'updatedAt']) &&
+      data.email is string && data.email.size() >= 3 && data.email.size() <= 150 &&
+      data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
+      data.phone is string && data.phone.size() <= 30 &&
+      isValidApartmentId(data.apartmentId) &&
+      data.role in ['admin', 'member'] &&
+      data.pinCode is string && data.pinCode.size() <= 8 &&
+      data.claimed is bool &&
+      data.claimedByUid is string && data.claimedByUid.size() <= 128 &&
+      isValidUidList(data.adminUids, 8) &&
+      data.createdBy is string && data.createdBy.size() >= 1 && data.createdBy.size() <= 128 &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidContribution(data) {
+      return data.keys().hasAll([
+        'type', 'monthKey', 'specialCollectionId', 'specialTitle', 'apartmentId',
+        'amount', 'status', 'paidDate', 'paymentMode', 'reference', 'notes',
+        'voidReason', 'recordedByUid', 'recordedByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'type', 'monthKey', 'specialCollectionId', 'specialTitle', 'apartmentId',
+        'amount', 'status', 'paidDate', 'paymentMode', 'reference', 'notes',
+        'voidReason', 'recordedByUid', 'recordedByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.type in ['monthly', 'special'] &&
+      isValidMonthKey(data.monthKey) &&
+      data.specialCollectionId is string && data.specialCollectionId.size() <= 128 &&
+      data.specialTitle is string && data.specialTitle.size() <= 120 &&
+      isValidApartmentId(data.apartmentId) &&
+      data.amount is number && data.amount >= 0 &&
+      data.status in ['pending', 'paid', 'void'] &&
+      isValidDateStr(data.paidDate) &&
+      data.paymentMode in ['UPI', 'Cash', 'Bank', ''] &&
+      data.reference is string && data.reference.size() <= 100 &&
+      data.notes is string && data.notes.size() <= 500 &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.recordedByUid is string && data.recordedByUid.size() >= 1 && data.recordedByUid.size() <= 128 &&
+      data.recordedByName is string && data.recordedByName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidSpecialCollection(data) {
+      return data.keys().hasAll([
+        'title', 'description', 'totalAmount', 'perApartmentAmount', 'dueDate',
+        'status', 'voidReason', 'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'title', 'description', 'totalAmount', 'perApartmentAmount', 'dueDate',
+        'status', 'voidReason', 'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+      data.description is string && data.description.size() <= 500 &&
+      data.totalAmount is number && data.totalAmount > 0 &&
+      data.perApartmentAmount is number && data.perApartmentAmount > 0 &&
+      isValidDateStr(data.dueDate) &&
+      data.status in ['active', 'completed', 'void'] &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      data.createdByName is string && data.createdByName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAdvance(data) {
+      return data.keys().hasAll([
+        'apartmentId', 'residentName', 'purpose', 'amount', 'advanceDate',
+        'reimbursedAmount', 'status', 'clearedDate', 'paymentMode', 'reference',
+        'notes', 'voidReason', 'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'apartmentId', 'residentName', 'purpose', 'amount', 'advanceDate',
+        'reimbursedAmount', 'status', 'clearedDate', 'paymentMode', 'reference',
+        'notes', 'voidReason', 'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidApartmentId(data.apartmentId) &&
+      data.residentName is string && data.residentName.size() >= 1 && data.residentName.size() <= 80 &&
+      data.purpose is string && data.purpose.size() >= 1 && data.purpose.size() <= 200 &&
+      data.amount is number && data.amount > 0 &&
+      isValidDateStr(data.advanceDate) &&
+      data.reimbursedAmount is number && data.reimbursedAmount >= 0 &&
+      data.status in ['open', 'partial', 'cleared', 'void'] &&
+      isValidDateStr(data.clearedDate) &&
+      data.paymentMode in ['UPI', 'Cash', 'Bank', ''] &&
+      data.reference is string && data.reference.size() <= 100 &&
+      data.notes is string && data.notes.size() <= 500 &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidExpense(data) {
+      return data.keys().hasAll([
+        'date', 'monthKey', 'category', 'description', 'vendor', 'amount',
+        'paidBy', 'paidByApartmentId', 'paymentMode', 'reference', 'billPhotoUrl',
+        'notes', 'linkedRequestId', 'estimatedAmount', 'status', 'voidReason',
+        'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'date', 'monthKey', 'category', 'description', 'vendor', 'amount',
+        'paidBy', 'paidByApartmentId', 'paymentMode', 'reference', 'billPhotoUrl',
+        'notes', 'linkedRequestId', 'estimatedAmount', 'status', 'voidReason',
+        'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidDateStr(data.date) &&
+      isValidMonthKey(data.monthKey) &&
+      data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+      data.description is string && data.description.size() >= 1 && data.description.size() <= 200 &&
+      data.vendor is string && data.vendor.size() <= 120 &&
+      data.amount is number && data.amount > 0 &&
+      data.paidBy is string && data.paidBy.size() <= 80 &&
+      data.paidByApartmentId is string && data.paidByApartmentId.size() <= 16 &&
+      data.paymentMode in ['UPI', 'Cash', 'Bank'] &&
+      data.reference is string && data.reference.size() <= 100 &&
+      data.billPhotoUrl is string && data.billPhotoUrl.size() <= 220000 &&
+      data.notes is string && data.notes.size() <= 500 &&
+      data.linkedRequestId is string && data.linkedRequestId.size() <= 128 &&
+      data.estimatedAmount is number && data.estimatedAmount >= 0 &&
+      data.status in ['active', 'void'] &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      data.createdByName is string && data.createdByName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidExpenseRequest(data) {
+      return data.keys().hasAll([
+        'title', 'description', 'category', 'expectedMonth', 'priority',
+        'partsEstimate', 'labourEstimate', 'estimatedAmount', 'vendor', 'quotes',
+        'requiresApproval', 'status', 'votes', 'comments', 'actualAmount',
+        'actualExpenseId', 'variance', 'billPhotoUrl', 'voidReason',
+        'createdByUid', 'createdByName', 'createdByApartment', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'title', 'description', 'category', 'expectedMonth', 'priority',
+        'partsEstimate', 'labourEstimate', 'estimatedAmount', 'vendor', 'quotes',
+        'requiresApproval', 'status', 'votes', 'comments', 'actualAmount',
+        'actualExpenseId', 'variance', 'billPhotoUrl', 'voidReason',
+        'createdByUid', 'createdByName', 'createdByApartment', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 150 &&
+      data.description is string && data.description.size() <= 800 &&
+      data.category is string && data.category.size() >= 1 && data.category.size() <= 80 &&
+      isValidMonthKey(data.expectedMonth) &&
+      data.priority in ['urgent', 'can_wait'] &&
+      data.partsEstimate is number && data.partsEstimate >= 0 &&
+      data.labourEstimate is number && data.labourEstimate >= 0 &&
+      data.estimatedAmount is number && data.estimatedAmount >= 0 &&
+      data.vendor is string && data.vendor.size() <= 120 &&
+      isValidObjectList(data.quotes, 5) &&
+      data.requiresApproval is bool &&
+      data.status in ['pending', 'approved', 'deferred', 'completed', 'void'] &&
+      data.votes is map && data.votes.size() <= 4 &&
+      isValidObjectList(data.comments, 30) &&
+      data.actualAmount is number && data.actualAmount >= 0 &&
+      data.actualExpenseId is string && data.actualExpenseId.size() <= 128 &&
+      data.variance is number &&
+      data.billPhotoUrl is string && data.billPhotoUrl.size() <= 220000 &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      data.createdByName is string && data.createdByName.size() <= 80 &&
+      isValidApartmentId(data.createdByApartment) &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidServiceAsset(data) {
+      return data.keys().hasAll([
+        'assetName', 'assetCategory', 'assetSpecs', 'lastServiceDate',
+        'intervalMonths', 'nextDueDate', 'vendor', 'cost', 'notes', 'photoUrl',
+        'warrantyPartName', 'warrantyPurchaseDate', 'warrantyEndDate',
+        'warrantyInvoiceUrl', 'history', 'status', 'voidReason',
+        'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'assetName', 'assetCategory', 'assetSpecs', 'lastServiceDate',
+        'intervalMonths', 'nextDueDate', 'vendor', 'cost', 'notes', 'photoUrl',
+        'warrantyPartName', 'warrantyPurchaseDate', 'warrantyEndDate',
+        'warrantyInvoiceUrl', 'history', 'status', 'voidReason',
+        'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.assetName is string && data.assetName.size() >= 1 && data.assetName.size() <= 120 &&
+      data.assetCategory is string && data.assetCategory.size() >= 1 && data.assetCategory.size() <= 60 &&
+      data.assetSpecs is string && data.assetSpecs.size() <= 400 &&
+      isValidDateStr(data.lastServiceDate) &&
+      data.intervalMonths is number && data.intervalMonths >= 0 && data.intervalMonths <= 120 &&
+      isValidDateStr(data.nextDueDate) &&
+      data.vendor is string && data.vendor.size() <= 120 &&
+      data.cost is number && data.cost >= 0 &&
+      data.notes is string && data.notes.size() <= 600 &&
+      data.photoUrl is string && data.photoUrl.size() <= 220000 &&
+      data.warrantyPartName is string && data.warrantyPartName.size() <= 120 &&
+      isValidDateStr(data.warrantyPurchaseDate) &&
+      isValidDateStr(data.warrantyEndDate) &&
+      data.warrantyInvoiceUrl is string && data.warrantyInvoiceUrl.size() <= 220000 &&
+      isValidObjectList(data.history, 25) &&
+      data.status in ['active', 'void'] &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidVendorContact(data) {
+      return data.keys().hasAll([
+        'name', 'role', 'category', 'phone', 'whatsapp', 'accountNumber',
+        'area', 'notes', 'status', 'voidReason', 'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'name', 'role', 'category', 'phone', 'whatsapp', 'accountNumber',
+        'area', 'notes', 'status', 'voidReason', 'createdByUid', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.name is string && data.name.size() >= 1 && data.name.size() <= 100 &&
+      data.role is string && data.role.size() >= 1 && data.role.size() <= 80 &&
+      data.category is string && data.category.size() >= 1 && data.category.size() <= 60 &&
+      data.phone is string && data.phone.size() <= 30 &&
+      data.whatsapp is string && data.whatsapp.size() <= 30 &&
+      data.accountNumber is string && data.accountNumber.size() <= 100 &&
+      data.area is string && data.area.size() <= 100 &&
+      data.notes is string && data.notes.size() <= 400 &&
+      data.status in ['active', 'void'] &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidRotation(data) {
+      return data.keys().hasAll(['monthKey', 'assignments', 'notes', 'updatedByUid', 'updatedByName', 'memberUids', 'createdAt', 'updatedAt']) &&
+      data.keys().hasOnly(['monthKey', 'assignments', 'notes', 'updatedByUid', 'updatedByName', 'memberUids', 'createdAt', 'updatedAt']) &&
+      isValidMonthKey(data.monthKey) &&
+      data.assignments is map && data.assignments.size() <= 15 &&
+      data.notes is string && data.notes.size() <= 400 &&
+      data.updatedByUid is string && data.updatedByUid.size() >= 1 && data.updatedByUid.size() <= 128 &&
+      data.updatedByName is string && data.updatedByName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidMeeting(data) {
+      return data.keys().hasAll([
+        'monthKey', 'meetingDate', 'title', 'attendees', 'agendaSnapshot',
+        'notes', 'decisions', 'actionItems', 'status', 'voidReason',
+        'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      data.keys().hasOnly([
+        'monthKey', 'meetingDate', 'title', 'attendees', 'agendaSnapshot',
+        'notes', 'decisions', 'actionItems', 'status', 'voidReason',
+        'createdByUid', 'createdByName', 'memberUids', 'createdAt', 'updatedAt'
+      ]) &&
+      isValidMonthKey(data.monthKey) &&
+      isValidDateStr(data.meetingDate) &&
+      data.title is string && data.title.size() >= 1 && data.title.size() <= 150 &&
+      isValidStringList(data.attendees, 16) &&
+      data.agendaSnapshot is map && data.agendaSnapshot.size() <= 12 &&
+      data.notes is string && data.notes.size() <= 2000 &&
+      isValidObjectList(data.decisions, 30) &&
+      isValidObjectList(data.actionItems, 30) &&
+      data.status in ['draft', 'finalized', 'void'] &&
+      data.voidReason is string && data.voidReason.size() <= 300 &&
+      data.createdByUid is string && data.createdByUid.size() >= 1 && data.createdByUid.size() <= 128 &&
+      data.createdByName is string && data.createdByName.size() <= 80 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt is timestamp &&
+      data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll([
+        'action', 'module', 'entityId', 'summary', 'reason',
+        'actorUid', 'actorName', 'actorApartment', 'memberUids', 'createdAt'
+      ]) &&
+      data.keys().hasOnly([
+        'action', 'module', 'entityId', 'summary', 'reason',
+        'actorUid', 'actorName', 'actorApartment', 'memberUids', 'createdAt'
+      ]) &&
+      data.action is string && data.action.size() >= 1 && data.action.size() <= 60 &&
+      data.module is string && data.module.size() >= 1 && data.module.size() <= 60 &&
+      data.entityId is string && data.entityId.size() <= 128 &&
+      data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 300 &&
+      data.reason is string && data.reason.size() <= 300 &&
+      data.actorUid is string && data.actorUid == request.auth.uid &&
+      data.actorName is string && data.actorName.size() <= 80 &&
+      data.actorApartment is string && data.actorApartment.size() <= 16 &&
+      isValidUidList(data.memberUids, 20) &&
+      data.createdAt == request.time;
+    }
+
+    // =========================================================================
+    // COLLECTION RULES (15 COLLECTIONS)
+    // =========================================================================
+
+    match /buildings/{buildingId} {
+      allow get: if isValidId(buildingId) && isVerifiedUser() && (
+        isBootstrapAdmin() ||
+        (existing().memberUids is list && request.auth.uid in existing().memberUids)
+      );
+      allow list: if false;
+      allow create: if isValidId(buildingId) && isBootstrapAdmin() &&
+        isValidBuilding(incoming()) &&
+        incoming().ownerId == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(buildingId) && isVerifiedUser() &&
+        isValidBuilding(incoming()) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['memberUids', 'updatedAt']) &&
+            request.auth.uid in incoming().memberUids &&
+            incoming().memberUids.hasAll(existing().memberUids) &&
+            incoming().memberUids.size() == existing().memberUids.size() + 1 &&
+            exists(/databases/$(database)/documents/memberInvites/$(emailKey())) &&
+            get(/databases/$(database)/documents/memberInvites/$(emailKey())).data.email == request.auth.token.email
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /admins/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isAdmin());
+      allow list: if false;
+      allow create: if isValidId(uid) && isAdmin() &&
+        isValidAdminRegistry(incoming()) &&
+        incoming().uid == uid &&
+        incoming().assignedBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(uid) && isAdmin() &&
+        isValidAdminRegistry(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(uid) && isAdmin() && uid != request.auth.uid;
+    }
+
+    match /residents/{uid} {
+      allow get: if isValidId(uid) && (isOwner(uid) || isBuildingMember());
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(uid) && isVerifiedUser() &&
+        isValidResidentPublic(incoming()) &&
+        incoming().uid == uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            exists(/databases/$(database)/documents/memberInvites/$(emailKey())) &&
+            get(/databases/$(database)/documents/memberInvites/$(emailKey())).data.email == request.auth.token.email &&
+            incoming().role == get(/databases/$(database)/documents/memberInvites/$(emailKey())).data.role &&
+            incoming().apartmentId == get(/databases/$(database)/documents/memberInvites/$(emailKey())).data.apartmentId
+          )
+        );
+      allow update: if isValidId(uid) && isVerifiedUser() &&
+        isValidResidentPublic(incoming()) &&
+        incoming().uid == existing().uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            isOwner(uid) &&
+            isBuildingMember() &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'hasPin', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+
+      match /private/{docId} {
+        allow get: if isValidId(uid) && isValidId(docId) && (isOwner(uid) || isAdmin());
+        allow list: if false;
+        allow create: if isValidId(uid) && isValidId(docId) && isVerifiedUser() &&
+          isValidResidentPrivate(incoming()) &&
+          incoming().ownerId == uid &&
+          incoming().updatedAt == request.time &&
+          (isOwner(uid) || isAdmin());
+        allow update: if isValidId(uid) && isValidId(docId) && isVerifiedUser() &&
+          isValidResidentPrivate(incoming()) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().updatedAt == request.time &&
+          (isOwner(uid) || isAdmin());
+        allow delete: if false;
+      }
+    }
+
+    match /memberInvites/{inviteId} {
+      allow get: if isValidId(inviteId) && (
+        isAdmin() ||
+        (isVerifiedUser() && existing().email == request.auth.token.email)
+      );
+      allow list: if isVerifiedUser() && (
+        isBootstrapAdmin() ||
+        (existing().adminUids is list && request.auth.uid in existing().adminUids) ||
+        existing().email == request.auth.token.email
+      );
+      allow create: if isValidId(inviteId) && isAdmin() &&
+        isValidMemberInvite(incoming()) &&
+        incoming().createdBy == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(inviteId) && isVerifiedUser() &&
+        isValidMemberInvite(incoming()) &&
+        incoming().email == existing().email &&
+        incoming().createdBy == existing().createdBy &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          isAdmin() ||
+          (
+            existing().claimed == false &&
+            existing().email == request.auth.token.email &&
+            incoming().claimed == true &&
+            incoming().claimedByUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['claimed', 'claimedByUid', 'updatedAt'])
+          )
+        );
+      allow delete: if isValidId(inviteId) && isAdmin();
+    }
+
+    match /contributions/{contributionId} {
+      allow get: if isValidId(contributionId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(contributionId) && isAdmin() &&
+        isValidContribution(incoming()) &&
+        incoming().recordedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(contributionId) && isAdmin() &&
+        isValidContribution(incoming()) &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /specialCollections/{collectionId} {
+      allow get: if isValidId(collectionId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(collectionId) && isAdmin() &&
+        isValidSpecialCollection(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(collectionId) && isAdmin() &&
+        isValidSpecialCollection(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /advances/{advanceId} {
+      allow get: if isValidId(advanceId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(advanceId) && isAdmin() &&
+        isValidAdvance(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(advanceId) && isAdmin() &&
+        isValidAdvance(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /expenses/{expenseId} {
+      allow get: if isValidId(expenseId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(expenseId) && isAdmin() &&
+        isValidExpense(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(expenseId) && isAdmin() &&
+        isValidExpense(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /expenseRequests/{requestId} {
+      allow get: if isValidId(requestId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(requestId) && isBuildingMember() &&
+        isValidExpenseRequest(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().status in ['pending', 'approved'] &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(requestId) && isBuildingMember() &&
+        isValidExpenseRequest(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time && (
+          (isAdmin() && (incoming().status != 'void' || incoming().voidReason.size() >= 3)) ||
+          (
+            existing().status in ['pending', 'approved', 'deferred'] &&
+            incoming().status in ['pending', 'approved', 'deferred'] &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['votes', 'comments', 'quotes', 'status', 'updatedAt'])
+          )
+        );
+      allow delete: if false;
+    }
+
+    match /services/{serviceId} {
+      allow get: if isValidId(serviceId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(serviceId) && isAdmin() &&
+        isValidServiceAsset(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(serviceId) && isAdmin() &&
+        isValidServiceAsset(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /vendorContacts/{contactId} {
+      allow get: if isValidId(contactId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(contactId) && isAdmin() &&
+        isValidVendorContact(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(contactId) && isAdmin() &&
+        isValidVendorContact(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /rotations/{rotationId} {
+      allow get: if isValidId(rotationId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(rotationId) && isAdmin() &&
+        isValidRotation(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(rotationId) && isAdmin() &&
+        isValidRotation(incoming()) &&
+        incoming().updatedByUid == request.auth.uid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    match /meetings/{meetingId} {
+      allow get: if isValidId(meetingId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(meetingId) && isAdmin() &&
+        isValidMeeting(incoming()) &&
+        incoming().createdByUid == request.auth.uid &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isValidId(meetingId) && isAdmin() &&
+        isValidMeeting(incoming()) &&
+        incoming().createdByUid == existing().createdByUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        (incoming().status != 'void' || incoming().voidReason.size() >= 3);
+      allow delete: if false;
+    }
+
+    match /auditLogs/{logId} {
+      allow get: if isValidId(logId) && isBuildingMember();
+      allow list: if canListBuildingDoc();
+      allow create: if isValidId(logId) && isVerifiedUser() &&
+        isValidAuditLog(incoming()) &&
+        (isBuildingMember() || exists(/databases/$(database)/documents/memberInvites/$(emailKey())));
+      allow update: if false;
+      allow delete: if false;
+    }
+  }
+}

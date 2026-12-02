@@ -1,0 +1,6 @@
+{
+  "name": "Venkatadri Apartments – Maintenance Hub",
+  "description": "Mobile-first resident maintenance, treasury fund, expense approvals, service history, and reporting hub for Venkatadri Apartments, Chennai.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
